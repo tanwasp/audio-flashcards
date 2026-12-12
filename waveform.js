@@ -183,12 +183,16 @@ export function createWaveEditor(root, { onTrim }) {
   $('#trim-btn').addEventListener('click', () => { haptic('select'); setTrimming(true); });
   $('#trim-cancel').addEventListener('click', () => setTrimming(false));
   $('#trim-reset').addEventListener('click', () => { sel = { start: 0, end: clip.duration }; haptic('tap'); draw(); });
-  $('#trim-done').addEventListener('click', () => {
+  // Keep the current selection as the clip's trim.
+  function commitTrim() {
     const whole = sel.start < 0.01 && sel.end > clip.duration - 0.01;
     clip.trim = whole ? null : { start: Math.round(sel.start * 100) / 100, end: Math.round(sel.end * 100) / 100 };
-    haptic('success');
     setTrimming(false);
-    onTrim(clip.trim);
+    return clip.trim;
+  }
+  $('#trim-done').addEventListener('click', () => {
+    haptic('success');
+    onTrim(commitTrim());
   });
 
   window.addEventListener('resize', () => requestAnimationFrame(draw));
@@ -235,6 +239,10 @@ export function createWaveEditor(root, { onTrim }) {
   return {
     meter,
     pause: pauseMine,
+    // Saving mid-trim keeps what's selected rather than silently dropping it.
+    finishTrimming() {
+      if (trimming && clip) commitTrim();
+    },
     // Show a clip: { blob, peaks?, duration?, trim? }. Fills in the peaks and duration it
     // can work out and returns the clip so they can be saved with the card.
     async show(newClip) {

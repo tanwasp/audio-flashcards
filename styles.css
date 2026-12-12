@@ -137,7 +137,7 @@ input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 /* ---------- deck ---------- */
 
 
-#card-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+#card-list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .card-row {
   display: flex;
   align-items: center;
@@ -741,3 +741,8 @@ dialog.sheet.closing::backdrop { opacity: 0; transition: opacity 0.18s; }
 .flashcard.flash-good { border-color: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent); }
 .flashcard.flash-again { border-color: var(--danger); box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 22%, transparent); animation: shake 0.3s; }
 .grade:active { transform: scale(0.93); }
+
+/* Long words and phrases wrap or shorten instead of making the page wider than the screen. */
+.view { min-width: 0; }
+.flashcard, .flashcard > div { min-width: 0; max-width: 100%; }
+.flashcard .big-text, .flashcard .native, .flashcard .meaning, .flashcard .note { overflow-wrap: anywhere; }

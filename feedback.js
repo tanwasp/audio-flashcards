@@ -66,7 +66,8 @@ export function audioCtx() {
     if (!AC) return null;
     ctx = new AC();
   }
-  if (ctx.state === 'suspended') ctx.resume();
+  // 'interrupted' is iPhone's state after a call or switching apps; it needs a resume too.
+  if (ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
   return ctx;
 }
 

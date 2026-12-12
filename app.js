@@ -1,7 +1,7 @@
 // Audio Flashcards: flashcards with audio, stored locally in IndexedDB.
 
 import { createWaveEditor, resamplePeaks } from './waveform.js';
-import { playRange, stop as stopAudio, isPlaying } from './player.js';
+import { playRange, stop as stopAudio, isPlaying, unlock as unlockAudio } from './player.js';
 import { haptic, sound, mascot, confirmSheet, feedbackSettings, audioCtx } from './feedback.js';
 import { dayKey, addDays, daysBetween, isDue, isNew, schedule, formatInterval } from './srs.js';
 import { XP, BADGES, emptyDay, summarize, earnedBadges } from './game.js';
@@ -370,6 +370,7 @@ let recorder = null;
 let recordTimer = null;
 let stopMeter = null;
 let micOpening = false;
+let cancelOpening = false; // stop was tapped while the mic was still opening
 let recordingSaved = Promise.resolve(); // settles once a stopped recording is in the editor
 
 // Stop and keep what was recorded (also used when leaving the screen mid-recording).
@@ -379,19 +380,47 @@ function stopRecording() {
   return Promise.race([recordingSaved, new Promise((r) => setTimeout(r, 3000))]);
 }
 
+const MIN_RECORDING = 0.4; // seconds; anything shorter was a mis-tap
+
+// Back to how the audio box looked before recording (keeps the previous clip, if any).
+function resetRecordUi() {
+  const btn = $('#record-btn');
+  btn.classList.remove('recording');
+  btn.setAttribute('aria-label', 'Record');
+  setAudioState(clip ? 'ready' : 'empty');
+  $('#record-status').textContent = 'Tap to record';
+}
+
 async function toggleRecording() {
   const btn = $('#record-btn');
+  // Haptics here, inside the tap: iPhone ignores them once the tap is over.
   if (recorder) {
+    haptic('heavy');
     stopRecording();
     return;
   }
-  if (micOpening) return;
+  if (micOpening) {
+    // Stop tapped before recording really started: cancel instead of ignoring it.
+    cancelOpening = true;
+    $('#record-status').textContent = 'Tap to record';
+    setAudioState(clip ? 'ready' : 'empty');
+    return;
+  }
+  haptic('heavy');
   micOpening = true;
+  cancelOpening = false;
   audioCtx(); // set up audio inside the tap, before the mic opens (iPhone needs this)
+  setAudioState('recording');
+  $('#record-status').textContent = 'Starting mic…';
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { noiseSuppression: true, echoCancellation: true, autoGainControl: true },
     });
+    if (cancelOpening || $('#view-add').hidden || document.hidden) {
+      stream.getTracks().forEach((t) => t.stop());
+      resetRecordUi();
+      return;
+    }
     const chunks = [];
     let started = Date.now();
     recorder = new MediaRecorder(stream);
@@ -404,19 +433,22 @@ async function toggleRecording() {
       stream.getTracks().forEach((t) => t.stop());
       clearInterval(recordTimer);
       const levels = stopMeter?.() ?? [];
-      btn.classList.remove('recording');
-      btn.setAttribute('aria-label', 'Record');
-      haptic('heavy');
       const type = recorder.mimeType;
       recorder = null;
+      if (duration < MIN_RECORDING || !chunks.length) {
+        resetRecordUi();
+        toast('Too short. Tap, say the word, then tap again.', 2400);
+        saved();
+        return;
+      }
+      btn.classList.remove('recording');
+      btn.setAttribute('aria-label', 'Record');
       setClip({ blob: new Blob(chunks, { type }), peaks: resamplePeaks(levels), duration, trim: null }).finally(saved);
     };
     stopAudio();
     recorder.start();
-    haptic('heavy');
     btn.classList.add('recording');
     btn.setAttribute('aria-label', 'Stop recording');
-    setAudioState('recording');
     stopMeter = editor.meter(stream);
     const t0 = Date.now();
     $('#record-status').textContent = 'Recording… 0:00';
@@ -426,7 +458,7 @@ async function toggleRecording() {
     }, 250);
   } catch (err) {
     recorder = null;
-    haptic('error');
+    resetRecordUi();
     toast('Microphone not available');
   } finally {
     micOpening = false;
@@ -453,6 +485,28 @@ function startNewCard() {
   form.reset();
 }
 
+// The form's last button: "Cancel" while editing (back to the deck, nothing changed),
+// "Clear" on a new card (asks first if that would throw work away).
+const clearBtn = form.querySelector('button[type=reset]');
+clearBtn.addEventListener('click', async (e) => {
+  e.preventDefault();
+  if (form.cardId.value) {
+    haptic('tap');
+    startNewCard();
+    showView('list');
+    return;
+  }
+  const hasWork = clip || recorder || TEXT_FIELDS.some((k) => k !== 'language' && form[k].value.trim());
+  if (hasWork && !(await confirmSheet({
+    title: 'Clear this card?',
+    body: clip || recorder ? 'The recording and everything you typed will be removed.' : 'Everything you typed will be removed.',
+    confirm: 'Clear',
+    danger: true,
+  }))) return;
+  await stopRecording(); // let a recording in progress land first, or it would reappear
+  startNewCard();
+});
+
 form.addEventListener('reset', () => {
   // Leaving an edit brings back the new card that was being written; otherwise
   // (Clear, or after saving a new card) that draft is discarded.
@@ -461,6 +515,7 @@ form.addEventListener('reset', () => {
   setTimeout(() => {
     form.cardId.value = '';
     $('#form-title').textContent = 'New card';
+    clearBtn.textContent = 'Clear';
     $('#delete-btn').hidden = true;
     $('#form-error').hidden = true;
     if (wasEditing) {
@@ -477,16 +532,7 @@ let saving = false;
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (saving) return;
-  saving = true;
-  try {
-    await saveCard();
-  } finally {
-    saving = false;
-  }
-});
-
-async function saveCard() {
-  await stopRecording();
+  // Checked here, inside the tap, so the haptic for either outcome works on iPhone.
   const v = Object.fromEntries(TEXT_FIELDS.map((k) => [k, form[k].value.trim()]));
   const problem =
     !v.romanization && !v.native ? 'Add the romanization or the written form.' :
@@ -502,6 +548,18 @@ async function saveCard() {
     return;
   }
   $('#form-error').hidden = true;
+  haptic('success');
+  saving = true;
+  try {
+    await saveCard(v);
+  } finally {
+    saving = false;
+  }
+});
+
+async function saveCard(v) {
+  await stopRecording();
+  editor.finishTrimming();
 
   const editing = !!form.cardId.value;
   const id = form.cardId.value || crypto.randomUUID();
@@ -520,7 +578,6 @@ async function saveCard() {
   await refreshLanguages();
 
   if (editing) {
-    haptic('success');
     toast('Card updated ✓');
     startNewCard();
     showView('list');
@@ -555,6 +612,7 @@ async function editCard(id) {
   form.cardId.value = c.id;
   for (const k of TEXT_FIELDS) form[k].value = c[k] ?? '';
   $('#form-title').textContent = 'Edit card';
+  clearBtn.textContent = 'Cancel';
   $('#delete-btn').hidden = false;
   $('#form-error').hidden = true;
   // Keep the saved audio unless a new one is recorded or it's removed.
@@ -589,7 +647,6 @@ function celebrateSaved(text, addedToday, total) {
   pop.classList.remove('out', 'in');
   void pop.offsetWidth;
   pop.classList.add('in');
-  haptic('success');
   sound(milestone ? 'goal' : 'saved');
   if (milestone) celebrate();
 
@@ -755,8 +812,15 @@ document.querySelectorAll('.settings select').forEach((sel) => sel.addEventListe
 $('#set-goal').addEventListener('change', async (e) => {
   settings.goal = Number(e.target.value);
   await saveSettings();
-  // Today's record may now meet (or still miss) the new goal.
-  await updateToday(() => {});
+  // Today's record may now meet, or no longer meet, the new goal. The goal bonus
+  // goes with it, so changing the setting back and forth can't farm XP.
+  const day = await getDay(dayKey());
+  const met = day.reviews >= settings.goal;
+  if (met !== day.goalMet) {
+    day.goalMet = met;
+    day.xp = Math.max(0, day.xp + (met ? XP.goal : -XP.goal));
+    await putDay(day);
+  }
   renderMe();
 });
 $('#set-new').addEventListener('change', (e) => { settings.newPerDay = Number(e.target.value); saveSettings(); });
@@ -810,38 +874,121 @@ $('#set-reminders').addEventListener('change', async (e) => {
 
 // ---------- import / export ----------
 
-$('#export-btn').addEventListener('click', async () => {
+// Export. iPhone home-screen apps can't download files, so use the share sheet
+// ("Save to Files") where there is one. Building the file takes a moment, and
+// iPhone only opens the share sheet straight from a tap, so if it refuses, the
+// button turns into "Save backup" and the next tap shares the finished file.
+let readyBackup = null;
+
+async function buildBackup() {
   const cards = await Promise.all(
     (await getAllCards()).map(async (c) => ({ ...c, audio: c.audio ? await blobToDataUrl(c.audio) : null }))
   );
   const backup = { version: 2, cards, days: await getAllDays(), settings, profile };
-  const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-  const date = new Date().toISOString().slice(0, 10);
-  el('a', { href: URL.createObjectURL(blob), download: `flashcards-${date}.json` }).click();
+  return new File([JSON.stringify(backup)], `flashcards-${dayKey()}.json`, { type: 'application/json' });
+}
+
+function downloadFile(file) {
+  const url = URL.createObjectURL(file);
+  const a = el('a', { href: url, download: file.name, hidden: '' });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function shareFile(file) {
+  try {
+    await navigator.share({ files: [file], title: 'Flashcards backup' });
+    return 'done';
+  } catch (err) {
+    return err?.name === 'AbortError' ? 'done' : err?.name === 'NotAllowedError' ? 'needs-tap' : 'failed';
+  }
+}
+
+function resetExportBtn() {
+  readyBackup = null;
+  $('#export-btn').textContent = 'Export';
+}
+
+$('#export-btn').addEventListener('click', async () => {
+  haptic('tap');
+  if (readyBackup) {
+    const file = readyBackup;
+    resetExportBtn();
+    if ((await shareFile(file)) === 'failed') downloadFile(file);
+    return;
+  }
+  $('#export-btn').textContent = 'Preparing…';
+  let file;
+  try {
+    file = await buildBackup();
+  } catch {
+    resetExportBtn();
+    toast('Export failed');
+    return;
+  }
+  const canShare = navigator.canShare?.({ files: [file] });
+  if (!canShare) { resetExportBtn(); downloadFile(file); return; }
+  const result = await shareFile(file);
+  if (result === 'needs-tap') {
+    readyBackup = file;
+    $('#export-btn').textContent = 'Save backup';
+    toast('Backup ready. Tap “Save backup”.', 2400);
+  } else {
+    resetExportBtn();
+    if (result === 'failed') downloadFile(file);
+  }
 });
 
+// Import merges a backup into this device. A card already here is only replaced
+// if the backup's copy is newer, so an old backup can't undo review progress.
 $('#import-input').addEventListener('change', async (e) => {
   const file = e.target.files[0];
+  e.target.value = '';
   if (!file) return;
+  let backup;
   try {
-    const backup = JSON.parse(await file.text());
-    for (const c of backup.cards) {
-      await putCard({ ...c, id: c.id ?? crypto.randomUUID(), audio: c.audio ? await dataUrlToBlob(c.audio) : null });
+    backup = JSON.parse(await file.text());
+    if (!Array.isArray(backup?.cards)) throw new Error('no cards');
+  } catch {
+    toast('Import failed: not a flashcards backup');
+    return;
+  }
+  try {
+    // Decode everything first so a bad file doesn't leave a half-finished import.
+    const incoming = await Promise.all(backup.cards.map(async (c) => ({
+      ...c,
+      id: c.id ?? crypto.randomUUID(),
+      audio: c.audio ? await dataUrlToBlob(c.audio) : null,
+    })));
+    const mine = new Map((await getAllCards()).map((c) => [c.id, c]));
+    let added = 0, updated = 0, kept = 0;
+    for (const c of incoming) {
+      const have = mine.get(c.id);
+      if (have && (have.updatedAt ?? have.createdAt ?? 0) >= (c.updatedAt ?? c.createdAt ?? 0)) { kept++; continue; }
+      await tx(STORE, 'readwrite', (s) => s.put(c)); // keep the backup's own updatedAt
+      if (have) updated++; else added++;
     }
     // Merge history, keeping whichever copy of a day has more activity.
     for (const d of backup.days ?? []) {
-      const mine = await getDay(d.date);
-      if (d.reviews + d.added >= mine.reviews + mine.added) await putDay({ ...emptyDay(d.date), ...d });
+      if (!d?.date) continue;
+      const day = await getDay(d.date);
+      if ((d.reviews ?? 0) + (d.added ?? 0) > day.reviews + day.added) await putDay({ ...emptyDay(d.date), ...d });
     }
     if (backup.settings) { settings = { ...DEFAULT_SETTINGS, ...backup.settings, reminders: settings.reminders }; await saveSettings(); }
+    if (backup.profile?.perfectSessions > (profile.perfectSessions ?? 0)) {
+      profile.perfectSessions = backup.profile.perfectSessions;
+      await saveProfile();
+    }
     await refreshLanguages();
     await checkBadges();
     renderMe();
-    toast(`Imported ${plural(backup.cards.length, 'card')}`);
-  } catch (err) {
-    toast('Import failed: not a deck file');
+    const parts = [added && `${plural(added, 'new card')}`, updated && `${updated} updated`, kept && `${kept} already up to date`].filter(Boolean);
+    toast(`Imported: ${parts.join(', ') || 'nothing new'}`, 2600);
+  } catch {
+    toast('Import failed: the backup looks damaged.', 2600);
   }
-  e.target.value = '';
 });
 
 // ---------- review ----------
@@ -1069,6 +1216,7 @@ function endSession() {
 $('#start-review').addEventListener('click', async () => {
   if (session) return;
   haptic('heavy');
+  if (mode === 'audio') unlockAudio(); // the first card plays after a storage read
   const today = dayKey();
   const pool = reviewable(await getAllCards());
   const { due, fresh } = scheduledQueue(pool, today, await getDay(today));
@@ -1081,6 +1229,7 @@ $('#start-review').addEventListener('click', async () => {
 
 $('#start-practice').addEventListener('click', async () => {
   if (session) return;
+  if (mode === 'audio') unlockAudio();
   const pool = reviewable(await getAllCards());
   if (!pool.length) {
     $('#review-empty').textContent = mode === 'audio' ? 'No cards with audio yet.' : 'No cards yet. Add some first.';
@@ -1142,7 +1291,8 @@ document.addEventListener('visibilitychange', () => {
 // ---------- offline / install ----------
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('sw.js');
+  // updateViaCache 'none': check for a new version on every launch, not just when the HTTP cache expires.
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
 }
 
 // Ask the browser not to evict our data under storage pressure.

@@ -74,6 +74,7 @@ export async function playRange(blob, { from = 0, to = null, owner: o = {} } = {
       await el.play();
       if (my !== token) return false;
     }
+    unlocked = true;
     o.onPlay?.();
     watchEnd(my);
     return true;
@@ -90,6 +91,18 @@ function watchEnd(my) {
     else requestAnimationFrame(check);
   };
   requestAnimationFrame(check);
+}
+
+// iPhone only lets audio start from inside a tap. Once the element has played
+// something from a tap it stays allowed, so screens that play after waiting on
+// storage (the first card of a review) call this at the start of the tap.
+const SILENCE = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+let unlocked = false;
+export function unlock() {
+  if (unlocked || owner || !el.paused) return;
+  unlocked = true;
+  el.src = SILENCE;
+  el.play().catch(() => (unlocked = false));
 }
 
 // Backups for when animation frames are paused (app in the background).

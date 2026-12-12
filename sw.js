@@ -2,7 +2,7 @@
 // cache so the app opens offline. Card data lives in IndexedDB, not here.
 // Also sends the daily reminder (Periodic Background Sync, where supported).
 
-const CACHE = 'audio-flashcards-v9';
+const CACHE = 'audio-flashcards-v10';
 const SHELL = [
   './',
   'index.html',
@@ -23,7 +23,8 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  const fresh = SHELL.map((path) => new Request(path, { cache: 'no-cache' }));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(fresh)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -38,10 +39,15 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   e.respondWith(
-    fetch(e.request)
+    // no-cache: always check with the server rather than the browser's HTTP cache.
+    // GitHub Pages lets browsers reuse files for 10 minutes, which right after a
+    // deploy could mix old and new files.
+    fetch(e.request.url, { cache: 'no-cache', credentials: 'same-origin' })
       .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy));
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(e.request, copy));
+        }
         return res;
       })
       .catch(() => caches.match(e.request, { ignoreSearch: true }))
